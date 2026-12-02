@@ -212,6 +212,9 @@ class EscapingFormatter(logging.Formatter):
 _log_handler = logging.StreamHandler(sys.stdout)
 _log_handler.setFormatter(EscapingFormatter('%(asctime)s %(levelname)s %(name)s: %(message)s'))
 logging.basicConfig(level=logging.DEBUG, handlers=[_log_handler])
+# A separate desktop process decides each transfer. No session means decline.
+CONSENT_COMMAND = os.environ.get("LUMEN_AIRDROP_CONSENT_COMMAND")
+CONSENT_LOCK = threading.Lock()
 
 with open(f'/sys/class/net/{args.iface}/address') as f:
     sid = f.read().strip().replace(':', '')
@@ -1116,6 +1119,39 @@ class Handler(BaseHTTPRequestHandler):
             # Remembered per connection: Ask and Upload share one TLS session,
             # so an Upload that never passed an Ask has nothing vouching for it.
             self._contacts_ok = True
+
+        # Do not answer /Ask or write link items until the desktop user accepts.
+        # Limit concurrent dialogs; a missing UI, timeout or error fails closed.
+        if not CONSENT_LOCK.acquire(blocking=False):
+            self.reject(503, 'another AirDrop decision is in progress')
+            return
+        try:
+            approved = False
+            if CONSENT_COMMAND:
+                try:
+                    decision = subprocess.run(
+                        [CONSENT_COMMAND],
+                        input=json.dumps({
+                            'sender': ask.get('SenderComputerName'),
+                            'files': [{'name': f.get('FileName')} for f in files
+                                      if isinstance(f, dict)],
+                            'items': [i for i in items[:4] if isinstance(i, str)],
+                        }),
+                        text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        timeout=50, check=False,
+                    )
+                    approved = decision.returncode == 0 and decision.stdout.strip() == 'accept'
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            if not approved:
+                logging.info('ask declined by desktop user or unavailable UI')
+                # An iPhone user decline returned 401 on /Ask in the paired test.
+                self.send_response(401)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+        finally:
+            CONSENT_LOCK.release()
 
         # A `links` transfer is Ask-only: with SUPPORTS_URL (0x01) advertised,
         # iOS puts the URL straight into Items and sends no /Upload at all, so
